@@ -1,6 +1,6 @@
 /* listening.js — 浏览器端听力导入、转写与三级对齐
  *
- * 转写有三条路，按可用性依次降级，任何一条都不应该让功能直接失效：
+ * 转写有三条路，按可用性依次降级，任何一条都不该让功能直接失效：
  *   1. 配了大模型 Key → 走 ASR 接口（最快最准）
  *   2. 没 Key → transformers.js 在浏览器里跑 whisper-tiny
  *      （模型走 hf-mirror.com，国内可达；编码器 9MB + 解码器 29MB，手机上偏慢）
@@ -21,6 +21,20 @@ const GAP_SEC = 0.9;                                  // 对应 Python 的 liste
 function markValue(raw) {
   if (/^\d+$/.test(raw)) return parseInt(raw, 10);
   return NUM_WORDS[raw.toLowerCase()] ?? null;
+}
+
+/* 按句切分，但不用 lookbehind。
+   含 (?<=...) 的正则字面量在 iOS Safari 16.4 以下会在模块解析阶段直接抛
+   SyntaxError，整个 listening.js 就加载不出来了。
+   做法：先把切分点替换成哨兵 \u0001 再 split，结果与
+   /(?<=[.!?。！？])\s+|\n+/ 完全一致（$1 未参与匹配时替换为空串）。 */
+const RE_SENT_SPLIT = /([.!?。！？])\s+|\n+/g;
+function splitSentencesPlain(t) {
+  return String(t || '')
+    .replace(RE_SENT_SPLIT, '$1\u0001')
+    .split('\u0001')
+    .map(s => s.trim())
+    .filter(Boolean);
 }
 
 /* ------------------------------------------------------------ 切分 */
@@ -135,7 +149,7 @@ export function alignToQuestions(segments, listeningQuestions, groups = null) {
       out[String(n)] = marked[n] !== undefined
         ? marked[n]
         /* 录音里没口播这题的题号（Whisper 漏识或题号被连读吞掉）：
-           回填完整原文并显式标注，继不留空 */
+           回填完整原文并显式标注，绝不留空 */
         : '[未定位到本题独立录音片段，以下为完整听力原文]\n' + full;
     }
     if (Object.keys(out).length) return out;
@@ -221,16 +235,11 @@ export async function decodeAudioTo16k(file, onStatus) {
 /* ------------------------------------------------------------ 转写实现 */
 let _pipe = null, _pipeModel = '';
 
-async function hasWebGPU() {
-  try { return !!navigator.gpu && !!(await navigator.gpu.requestAdapter()); }
-  catch { return false; }
-}
-
-export async function transcribeBrowser(file, opts = {}, onStatus) {
+export async function transcribeBrowser(file, opts = {}, onStatus, onProgress) {
   const model = opts.model || 'Xenova/whisper-tiny';
   const host = opts.mirror === false ? 'https://huggingface.co/' : 'https://hf-mirror.com/';
   onStatus?.(`加载浏览器语音模型 ${model}（首次约 40MB）…`);
-  const tf = await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3');
+  const tf = await import(`${'https://cdn.jsdelivr.net/npm'}/@huggingface/transformers@3`);
   tf.env.allowLocalModels = false;
   tf.env.remoteHost = host;
   tf.env.useBrowserCache = true;
@@ -239,7 +248,7 @@ export async function transcribeBrowser(file, opts = {}, onStatus) {
     const device = opts.device || (await hasWebGPU() ? 'webgpu' : 'wasm');
     _pipe = await tf.pipeline('automatic-speech-recognition', model, {
       device,
-      progress_callback: (p) => {
+      progress_items: (p) => {
         if (p.status === 'progress' && p.total) {
           onStatus?.(`下载模型 ${Math.round((p.loaded / p.total) * 100)}%`);
         }
@@ -267,10 +276,11 @@ export async function transcribeBrowser(file, opts = {}, onStatus) {
     }));
   } else {
     const texts = chunks.length ? chunks.map(c => c.text.trim())
-                                : String(out.text || '').split(/(?<=[.!?。！？])\s+/).filter(Boolean);
+                                : splitSentencesPlain(out.text);
     const step = duration / Math.max(1, texts.length);
     segments = texts.map((t, i) => ({ start: i * step, end: (i + 1) * step, text: t }));
   }
+  onProgress?.(1);
   return {
     engine: `browser_whisper(${model.split('/').pop()})`,
     language: opts.language || 'en',
@@ -281,8 +291,13 @@ export async function transcribeBrowser(file, opts = {}, onStatus) {
   };
 }
 
+async function hasWebGPU() {
+  try { return !!navigator.gpu && !!(await navigator.gpu.requestAdapter()); }
+  catch { return false; }
+}
+
 export async function transcribeApi(file, cfg, onStatus) {
-  /* OpenAI 兼容 /audio/transcriptions。浏览器直连需注意目标服务是否允许跳域。 */
+  /* OpenAI 兼容 /audio/transcriptions。浏览器直连需注意目标服务是否允许跨域。 */
   const url = (cfg.baseUrl || 'https://ark.cn-beijing.volces.com/api/v3').replace(/\/$/, '')
             + (cfg.asrPath || '/audio/transcriptions');
   onStatus?.('调用云端语音识别…');
@@ -294,11 +309,10 @@ export async function transcribeApi(file, cfg, onStatus) {
   const r = await fetch(url, { method: 'POST', headers: { Authorization: `Bearer ${cfg.apiKey}` }, body: fd });
   if (!r.ok) throw new Error(`ASR 接口 ${r.status}: ${(await r.text()).slice(0, 300)}`);
   const j = await r.json();
-  const segs = (j.segments || []).map(s => ({
-    start: Number(s.start || 0), end: Number(s.end || 0), text: String(s.text || '').trim(),
-  })).filter(s => s.text);
+  const segs = (j.segments || []).map(s => ({ start: Number(s.start || 0), end: Number(s.end || 0), text: String(s.text || '').trim() }))
+             .filter(s => s.text);
   if (!segs.length && j.text) {
-    const texts = String(j.text).split(/(?<=[.!?。！？])\s+/).filter(Boolean);
+    const texts = splitSentencesPlain(j.text);
     const step = (Number(j.duration) || texts.length) / Math.max(1, texts.length);
     texts.forEach((t, i) => segs.push({ start: i * step, end: (i + 1) * step, text: t }));
   }
@@ -309,14 +323,14 @@ export async function transcribeApi(file, cfg, onStatus) {
 
 /* 手动粘贴原文 → 合成 segments。没有时间戳也能用策略 1（口播题号），
    没有时间戳时策略 2/3 退化为按句平均分配，仍能保证每题都有内容。 */
-export function segmentsFromText(text) {
+export function segmentsFromText(text, targetCount = 0) {
   const t = String(text || '').trim();
   if (!t) return [];
-  /* 优先按口播题号标记切 */
-  const re = /(?=(?:question|number|no\.?)\s*(?:\d{1,3}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)\b)/i;
-  const parts = t.split(re).map(s => s.trim()).filter(Boolean);
+  /* 优先按口播题号标记切（lookahead 全平台支持，与 lookbehind 不同） */
+  const parts = t.split(/(?=(?:question|number|no\.?)\s*(?:\d{1,3}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)\b)/i)
+                 .map(s => s.trim()).filter(Boolean);
   const useParts = parts.length >= 2 ? parts
-                 : t.split(/(?<=[.!?。！？])\s+|\n+/).map(s => s.trim()).filter(Boolean);
+                 : splitSentencesPlain(t);
   const step = 3;                                    // 合成时间轴，仅用于排序与切分
   return useParts.map((s, i) => ({ start: i * step, end: (i + 1) * step - 0.1, text: s }));
 }
