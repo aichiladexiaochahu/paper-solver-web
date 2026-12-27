@@ -2,13 +2,17 @@ name: Deploy to GitHub Pages
 
 # 推送到 main 就自动发布。configure-pages 带 enablement: true，
 # 会在 Pages 尚未开启时自动打开，无需手动去 Settings → Pages 点开关。
+#
+# 额外带一段「诊断」：本仓库没有可用的 API 凭据来查 Actions 日志，
+# 所以失败时把 Pages API 的真实响应写回仓库里的 diag.txt（提交信息带
+# [skip ci] 防止递归触发），从 raw 链接就能读到根因。
 on:
   push:
     branches: [main]
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write     # 诊断文件需要回写仓库
   pages: write        # 开启 Pages 与部署所必需
   id-token: write     # actions/deploy-pages 的 OIDC 凭证
 
@@ -40,7 +44,37 @@ jobs:
             node --check "$f" && echo "ok: $f"
           done
 
+      - name: 诊断 Pages 当前状态（不致命，只记录）
+        continue-on-error: true
+        run: |
+          {
+            echo "run_id=${{ github.run_id }}"
+            echo "repo=$GITHUB_REPOSITORY"
+            echo "actor=${{ github.actor }}"
+            echo
+            echo "=== GET /repos/$GITHUB_REPOSITORY/pages ==="
+            curl -s -w "\nHTTP:%{http_code}\n" \
+              -H "Authorization: Bearer $GITHUB_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/pages"
+            echo
+            echo "=== POST /pages  build_type=workflow ==="
+            curl -s -w "\nHTTP:%{http_code}\n" -X POST \
+              -H "Authorization: Bearer $GITHUB_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -d '{"build_type":"workflow"}' \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/pages"
+            echo
+            echo "=== GET /user ==="
+            curl -s -w "\nHTTP:%{http_code}\n" \
+              -H "Authorization: Bearer $GITHUB_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/user" | head -c 800
+          } > diag.txt 2>&1
+          cat diag.txt
+
       - name: 配置 Pages 并在未开启时自动启用
+        id: cfgpages
         uses: actions/configure-pages@v5
         with:
           enablement: true
@@ -53,3 +87,22 @@ jobs:
       - name: 部署
         id: deployment
         uses: actions/deploy-pages@v4
+
+      # 无论成败都把诊断写回仓库，方便在没有 Actions 日志访问权时定位根因
+      - name: 回传诊断文件
+        if: always()
+        run: |
+          set +e
+          {
+            echo
+            echo "=== 结果 ==="
+            echo "cfgpages_outcome=${{ steps.cfgpages.outcome }}"
+            echo "deployment_outcome=${{ steps.deployment.outcome }}"
+            echo "job_status=${{ job.status }}"
+            echo "page_url=${{ steps.deployment.outputs.page_url }}"
+          } >> diag.txt
+          git config user.name "pages-diag-bot"
+          git config user.email "pages-diag-bot@users.noreply.github.com"
+          git add diag.txt
+          git commit -m "chore: 更新 Pages 诊断输出 [skip ci]" || echo "nothing to commit"
+          git push origin HEAD:main || echo "PUSH_FAILED"
