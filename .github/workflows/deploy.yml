@@ -1,0 +1,55 @@
+name: Deploy to GitHub Pages
+
+# 推送到 main 就自动发布。configure-pages 带 enablement: true，
+# 会在 Pages 尚未开启时自动打开，无需手动去 Settings → Pages 点开关。
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write        # 开启 Pages 与部署所必需
+  id-token: write     # actions/deploy-pages 的 OIDC 凭证
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # 显式钉 Node 22：仓库没有 package.json，src/*.js 是纯 ESM。
+      # Node 20 默认不做 ESM 语法探测，node --check 会把 export 当语法错误，
+      # 导致自检失败、整条流水线中断、站点发不出去。Node 22 起自动识别。
+      - name: 安装 Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: 语法自检（失败就不发布，避免推上去一个白屏站点）
+        run: |
+          node --version
+          for f in src/*.js; do
+            node --check "$f" && echo "ok: $f"
+          done
+
+      - name: 配置 Pages 并在未开启时自动启用
+        uses: actions/configure-pages@v5
+        with:
+          enablement: true
+
+      - name: 上传站点产物
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: .
+
+      - name: 部署
+        id: deployment
+        uses: actions/deploy-pages@v4
